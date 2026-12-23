@@ -466,6 +466,192 @@ app.post("/cancelSubscription", requireAuth, async (req, res) => {
   }
 });
 
+app.post("/cancelMembershipWithRefund", requireAuth, async (req, res) => {
+  const docRef = membershipDocRef(req.user.email);
+  let lockedForRefund = false;
+  let previousStatus = "verified";
+
+  try {
+    // 1. Atomic check-and-lock in Firestore to block double-refund race conditions.
+    const lockResult = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(docRef);
+      if (!snap.exists) {
+        return { ok: false, code: 404, message: "No active membership found." };
+      }
+      const data = snap.data() || {};
+      const status = String(data.lastTxnStatus || "");
+      if (status === "refunded") {
+        return { ok: false, code: 409, message: "This membership payment has already been refunded." };
+      }
+      if (status === "refund_in_progress") {
+        return { ok: false, code: 409, message: "A refund is already being processed for this account." };
+      }
+      const subscriptionId = String(data.razorpaySubscriptionId || "").trim();
+      const lastTxnRef = String(data.lastTxnRef || "").trim();
+      const planExpiresAtMs = Number(data.planExpiresAtMs || 0);
+      if (!SUB_ID_RE.test(subscriptionId)) {
+        return { ok: false, code: 400, message: "No Razorpay subscription is linked to this account." };
+      }
+      if (planExpiresAtMs <= Date.now()) {
+        return { ok: false, code: 400, message: "No active paid membership to cancel and refund." };
+      }
+      previousStatus = status || "verified";
+      tx.set(docRef, { lastTxnStatus: "refund_in_progress" }, { merge: true });
+      return { ok: true, subscriptionId, lastTxnRef };
+    });
+
+    if (!lockResult.ok) {
+      return res.status(lockResult.code).json({
+        cancelled: false,
+        refunded: false,
+        message: lockResult.message,
+      });
+    }
+    lockedForRefund = true;
+
+    const { subscriptionId, lastTxnRef } = lockResult;
+
+    // 2. Verify subscription ownership directly with Razorpay.
+    const subscription = await razorpay.subscriptions.fetch(subscriptionId);
+    const ownerEmail = normalizeEmail(subscription?.notes?.userEmail);
+    const ownerUid = String(subscription?.notes?.userId || "").trim();
+    if (ownerEmail !== req.user.email || (ownerUid && ownerUid !== req.user.uid)) {
+      await docRef.set({ lastTxnStatus: previousStatus }, { merge: true });
+      lockedForRefund = false;
+      return res.status(403).json({
+        cancelled: false,
+        refunded: false,
+        message: "Subscription ownership mismatch.",
+      });
+    }
+
+    // 3. Find the authoritative captured payment linked to this subscription.
+    let paymentId = PAY_ID_RE.test(lastTxnRef) ? lastTxnRef : "";
+    let verifiedLinkedToSub = false;
+
+    const invoicesRes = await razorpay.invoices.all({
+      subscription_id: subscriptionId,
+      count: 10,
+    });
+    const invoices = Array.isArray(invoicesRes?.items) ? invoicesRes.items : [];
+    const paidInvoice = invoices.find(
+      (inv) => inv && inv.status === "paid" && PAY_ID_RE.test(String(inv.payment_id || ""))
+    );
+    if (paidInvoice) {
+      paymentId = String(paidInvoice.payment_id);
+      verifiedLinkedToSub = true;
+    }
+
+    if (!PAY_ID_RE.test(paymentId)) {
+      await docRef.set({ lastTxnStatus: previousStatus }, { merge: true });
+      lockedForRefund = false;
+      return res.status(400).json({
+        cancelled: false,
+        refunded: false,
+        message: "No captured payment was found for this subscription.",
+      });
+    }
+
+    const payment = await razorpay.payments.fetch(paymentId);
+    const paymentSubEmail = normalizeEmail(payment?.email);
+    if (!verifiedLinkedToSub && paymentSubEmail && paymentSubEmail !== req.user.email) {
+      await docRef.set({ lastTxnStatus: previousStatus }, { merge: true });
+      lockedForRefund = false;
+      return res.status(403).json({
+        cancelled: false,
+        refunded: false,
+        message: "Payment verification mismatch.",
+      });
+    }
+
+    if (String(payment?.status || "") !== "captured") {
+      await docRef.set({ lastTxnStatus: previousStatus }, { merge: true });
+      lockedForRefund = false;
+      return res.status(400).json({
+        cancelled: false,
+        refunded: false,
+        message: `Latest payment is not eligible for refund (status: ${payment?.status || "unknown"}).`,
+      });
+    }
+
+    const alreadyRefundedPaise = Number(payment?.amount_refunded || 0);
+    const refundablePaise = Number(payment?.amount || 0) - alreadyRefundedPaise;
+    if (alreadyRefundedPaise > 0 || refundablePaise <= 0) {
+      await docRef.set(
+        {
+          activePlanId: "none",
+          planStartedAtMs: 0,
+          planExpiresAtMs: 0,
+          autoPayEnabled: false,
+          lastTxnStatus: "refunded",
+        },
+        { merge: true }
+      );
+      lockedForRefund = false;
+      return res.status(409).json({
+        cancelled: true,
+        refunded: false,
+        message: "This payment has already been refunded.",
+      });
+    }
+
+    // 4. Cancel the Razorpay subscription immediately (cancel_at_cycle_end = false).
+    const subStatus = String(subscription?.status || "").toLowerCase();
+    if (!["cancelled", "completed", "expired"].includes(subStatus)) {
+      await razorpay.subscriptions.cancel(subscriptionId, false);
+    }
+
+    // 5. Initiate full refund back to user's original bank/UPI/card account.
+    const refund = await razorpay.payments.refund(paymentId, {
+      amount: refundablePaise,
+      speed: "normal",
+      notes: {
+        reason: "user_cancelled_membership",
+        userEmail: req.user.email,
+        subscriptionId,
+      },
+    });
+
+    const amountInr = Math.round(refundablePaise / 100);
+
+    // 6. Revoke paid access immediately in Firestore.
+    await docRef.set(
+      {
+        activePlanId: "none",
+        planStartedAtMs: 0,
+        planExpiresAtMs: 0,
+        autoPayEnabled: false,
+        lastTxnRef: paymentId,
+        lastTxnStatus: "refunded",
+        lastRefundId: String(refund?.id || ""),
+        lastRefundAmountInr: amountInr,
+      },
+      { merge: true }
+    );
+    lockedForRefund = false;
+
+    return res.status(200).json({
+      cancelled: true,
+      refunded: true,
+      refundId: String(refund?.id || ""),
+      amountInr,
+      message: `Membership cancelled & refund of ₹${amountInr} initiated. Money will credit back to your original account in 5–7 business days.`,
+    });
+  } catch (err) {
+    console.error("cancelMembershipWithRefund failed:", err.message);
+    if (lockedForRefund) {
+      await docRef
+        .set({ lastTxnStatus: previousStatus }, { merge: true })
+        .catch(() => {});
+    }
+    return res.status(500).json({
+      cancelled: false,
+      refunded: false,
+      error: "Could not complete cancellation and refund right now. Please try again.",
+    });
+  }
+});
+
 app.listen(PORT, () => {
   console.log(`Zoya Razorpay backend listening on port ${PORT}`);
 });
