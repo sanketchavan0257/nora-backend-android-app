@@ -1,0 +1,19 @@
+{
+  "name": "zoya-razorpay-backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Server-side Razorpay Subscriptions (AutoPay) verification and webhook backend for Zoya Android app",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "firebase-admin": "^12.5.0",
+    "razorpay": "^2.9.4"
+  }
+}
